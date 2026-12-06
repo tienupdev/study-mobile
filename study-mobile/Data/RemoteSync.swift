@@ -65,7 +65,11 @@ enum RemoteSync {
                 try RemoteDB.run(c, "DELETE FROM patients WHERE id = $1", [d.remoteId])
             }
             // 2. patients (parents before records)
-            for p in snap.patients { try upsert(p, on: c) }
+            // Swapped ids (A: 1→2 while B: 2→1) cannot be applied row by row: each UPDATE checks the primary key
+            // immediately, so the first move collides with the row that still holds the target id.
+            // Phase A parks every moved row on a temporary id; phase B (below) moves it to its final id.
+            let current = try parkMovedPatients(snap.patients, on: c)
+            for p in snap.patients { try upsert(p, from: current[p.id], on: c) }
             // 3. records (immutable: insert only)
             for r in snap.records { try insert(r, on: c) }
             // 4. keep identity sequences ahead of the explicit ids we inserted
@@ -91,7 +95,27 @@ enum RemoteSync {
         StudyDB.DBError(message: "Xung đột dữ liệu: \(message)\nChưa có gì được gửi lên máy chủ.")
     }
 
-    private static func upsert(_ p: SyncPatient, on c: Connection) throws {
+    /// Phase A of a push: moves every patient whose id is changing to a temporary id that no row can hold
+    /// (above every existing and target id). Returns, per local patient id, the remote id its row now has.
+    private static func parkMovedPatients(_ patients: [SyncPatient], on c: Connection) throws -> [Int: Int] {
+        var current: [Int: Int] = [:]
+        let remoteMax = try RemoteDB.run(c, "SELECT COALESCE(MAX(id), 0)::bigint FROM patients")[0][0].int()
+        let base = max(remoteMax, patients.map { max($0.id, $0.syncedId ?? 0) }.max() ?? 0) + 1
+        for p in patients {
+            guard let old = p.syncedId else { continue }   // never pushed: nothing to move
+            if old == p.id {
+                current[p.id] = old
+                continue
+            }
+            let temp = base + old
+            try RemoteDB.run(c, "UPDATE patients SET id = $1::bigint WHERE id = $2::bigint", [temp, old])
+            current[p.id] = temp
+        }
+        return current
+    }
+
+    /// Phase B: moves the row (currently at `from`, if it is on the remote) to its final id and updates its fields.
+    private static func upsert(_ p: SyncPatient, from current: Int?, on c: Connection) throws {
         let updateSQL = """
             UPDATE patients SET id = $1::bigint, patient_code = $2, full_name = $3, date_of_birth = $4::date,
               gender = $5::gender_enum, address = $6, phone = $7, updated_at = $8::timestamp
@@ -104,8 +128,8 @@ enum RemoteSync {
         }
 
         do {
-            // Already on the remote under (possibly) another id: update it, moving the id (records cascade).
-            if let old = p.syncedId, try update(from: old) { return }
+            // Already on the remote: update it in place (its id was parked in phase A if it changed).
+            if let current, try update(from: current) { return }
 
             // Never pushed (or deleted remotely): match by patient code.
             let byCode = try RemoteDB.run(c, "SELECT id FROM patients WHERE patient_code = $1", [p.code])
