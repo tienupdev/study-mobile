@@ -50,6 +50,12 @@ extension UIViewController {
         present(a, animated: true)
     }
 
+    func showInfo(title: String, message: String) {
+        let a = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "Đóng", style: .default))
+        present(a, animated: true)
+    }
+
     func confirm(title: String, message: String, destructiveTitle: String, handler: @escaping () -> Void) {
         let a = UIAlertController(title: title, message: message, preferredStyle: .alert)
         a.addAction(UIAlertAction(title: "Hủy", style: .cancel))

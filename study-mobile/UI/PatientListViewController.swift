@@ -46,6 +46,8 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
     private var shown: [Patient] = []
     private let search = UISearchController(searchResultsController: nil)
     private var hasLoaded = false
+    private var syncButton: UIBarButtonItem!
+    private var offeredInitialPull = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -59,7 +61,11 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
         navigationItem.hidesSearchBarWhenScrolling = false
         definesPresentationContext = true
 
-        navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(addTapped))
+        let addButton = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(addTapped))
+        syncButton = UIBarButtonItem(image: UIImage(systemName: "icloud.and.arrow.up"), style: .plain,
+                                     target: self, action: #selector(syncTapped))
+        syncButton.accessibilityLabel = "Đồng bộ với máy chủ"
+        navigationItem.rightBarButtonItems = [addButton, syncButton]
         tableView.register(PatientCell.self, forCellReuseIdentifier: PatientCell.reuseID)
         NotificationCenter.default.addObserver(self, selector: #selector(reload), name: .patientDidChange, object: nil)
         tableView.keyboardDismissMode = .onDrag
@@ -72,6 +78,14 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
         reload()
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if !offeredInitialPull {
+            offeredInitialPull = true
+            Task { await offerInitialPull() }
+        }
+    }
+
     @objc private func reload() {
         Task { [self] in
             do {
@@ -82,6 +96,93 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
                 showError(error, title: "Không tải được danh sách")
             }
             refreshControl?.endRefreshing()
+            await updateSyncButton()
+        }
+    }
+
+    // MARK: Sync with remote
+
+    /// Filled cloud icon = there are local changes not yet on the server.
+    private func updateSyncButton() async {
+        let pending = (try? await StudyDB.shared.pendingCount()) ?? 0
+        syncButton.image = UIImage(systemName: pending > 0 ? "icloud.and.arrow.up.fill" : "icloud.and.arrow.up")
+        syncButton.accessibilityValue = pending > 0 ? "\(pending) thay đổi chưa gửi" : "Đã đồng bộ"
+    }
+
+    @objc private func syncTapped() {
+        Task { [self] in
+            let pending = (try? await StudyDB.shared.pendingCount()) ?? 0
+            guard pending > 0 else {
+                showInfo(title: "Đã đồng bộ", message: "Không có thay đổi nào cần gửi lên máy chủ.")
+                return
+            }
+            let busy = await presentBusy("Đang gửi \(pending) thay đổi…")
+            do {
+                let report = try await RemoteSync.push()
+                await dismissBusy(busy)
+                showInfo(title: "Đồng bộ xong", message: "Đã gửi: \(report.summary).")
+            } catch {
+                await dismissBusy(busy)
+                showError(error, title: "Đồng bộ thất bại")
+            }
+            reload()
+        }
+    }
+
+    /// First launch with an empty local database: offer to download the existing remote data once.
+    private func offerInitialPull() async {
+        guard (try? await StudyDB.shared.initialPullState()) == nil else { return }
+        if ((try? await StudyDB.shared.localPatientCount()) ?? 0) > 0 {
+            try? await StudyDB.shared.setInitialPullState("skipped")
+            return
+        }
+        let a = UIAlertController(
+            title: "Tải dữ liệu từ máy chủ?",
+            message: "Ứng dụng giờ lưu dữ liệu trên máy. Tải dữ liệu hiện có từ máy chủ về một lần? (Chỉ tải dữ liệu, không tải ảnh.)",
+            preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "Bắt đầu trống", style: .cancel) { _ in
+            Task { try? await StudyDB.shared.setInitialPullState("skipped") }
+        })
+        a.addAction(UIAlertAction(title: "Tải về", style: .default) { [weak self] _ in
+            Task { await self?.runInitialPull() }
+        })
+        present(a, animated: true)
+    }
+
+    private func runInitialPull() async {
+        let busy = await presentBusy("Đang tải dữ liệu…")
+        do {
+            let report = try await RemoteSync.pullInitial()
+            await dismissBusy(busy)
+            showInfo(title: "Đã tải xong", message: "Đã tải: \(report.summary).")
+        } catch {
+            // Not marked as done: the question comes back on the next launch.
+            await dismissBusy(busy)
+            showError(error, title: "Không tải được dữ liệu")
+        }
+        reload()
+    }
+
+    private func presentBusy(_ text: String) async -> UIAlertController {
+        let a = UIAlertController(title: text, message: "\n", preferredStyle: .alert)
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.startAnimating()
+        a.view.addSubview(spinner)
+        NSLayoutConstraint.activate([
+            spinner.centerXAnchor.constraint(equalTo: a.view.centerXAnchor),
+            spinner.bottomAnchor.constraint(equalTo: a.view.bottomAnchor, constant: -20),
+        ])
+        // Wait until it is on screen, otherwise a fast sync could dismiss it before it appears.
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            present(a, animated: true) { cont.resume() }
+        }
+        return a
+    }
+
+    private func dismissBusy(_ a: UIAlertController) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            a.dismiss(animated: true) { cont.resume() }
         }
     }
 
