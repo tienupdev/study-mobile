@@ -121,6 +121,9 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         case .tabs:
             let cell = tableView.dequeueReusableCell(withIdentifier: "tabs", for: indexPath) as! PeriodTabsCell
             cell.control.selectedSegmentIndex = TimePoint.allCases.firstIndex(of: period) ?? 0
+            for (i, tp) in TimePoint.allCases.enumerated() {
+                cell.control.setTitle(tp.label + periodStatus(tp), forSegmentAt: i)
+            }
             cell.onChange = { [weak self] tp in
                 guard let self else { return }
                 self.view.endEditing(true)
@@ -258,6 +261,17 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         genderCell?.field.text = Gender.allCases[row].label
     }
 
+    /// Status emoji for a period: 🔴 one category recorded, 🟡 two, 🟢 all three, none when empty.
+    private func periodStatus(_ tp: TimePoint) -> String {
+        let categories = Set(records.filter { $0.timePoint == tp }.map { $0.category }).count
+        switch categories {
+        case 0: return ""
+        case 1: return " 🔴"
+        case 2: return " 🟡"
+        default: return " 🟢"
+        }
+    }
+
     // MARK: Zinc
 
     private func saveZinc(_ value: String) {
@@ -272,7 +286,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
             } catch { showError(error, title: "Không lưu được") }
             zincSaving = false
             zincDraft = zincValue(for: period)
-            tableView.reloadSections([Section.zinc.rawValue], with: .none)
+            tableView.reloadSections([Section.tabs.rawValue, Section.zinc.rawValue], with: .none)
         }
     }
 

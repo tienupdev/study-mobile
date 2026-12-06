@@ -9,6 +9,7 @@ final class PeriodTabsCell: UITableViewCell {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         selectionStyle = .none
         control.translatesAutoresizingMaskIntoConstraints = false
+        control.apportionsSegmentWidthsByContent = true
         control.setTitleTextAttributes([.font: UIFont.systemFont(ofSize: 12, weight: .medium)], for: .normal)
         control.addTarget(self, action: #selector(changed), for: .valueChanged)
         contentView.addSubview(control)
