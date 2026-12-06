@@ -2,10 +2,11 @@ import UIKit
 import PhotosUI
 
 final class PatientDetailViewController: UITableViewController, PHPickerViewControllerDelegate,
-                                         UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+                                         UIImagePickerControllerDelegate, UINavigationControllerDelegate,
+                                         UIPickerViewDataSource, UIPickerViewDelegate {
     private enum Section: Int, CaseIterable { case info, tabs, patient, prescription, zinc }
 
-    private let patientId: Int
+    private var patientId: Int
     private var patient: Patient?
     private var records: [PatientRecord] = []
     private var period: TimePoint = .before_treatment
@@ -13,6 +14,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
     private var zincSaving = false
     private var uploading: Set<PhotoCategory> = []
     private var pendingCategory: PhotoCategory = .patient
+    private weak var genderCell: InfoFieldCell?
 
     init(patientId: Int) {
         self.patientId = patientId
@@ -24,13 +26,12 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         super.viewDidLoad()
         title = "Bệnh nhân"
         navigationItem.largeTitleDisplayMode = .never
-        navigationItem.rightBarButtonItems = [
-            UIBarButtonItem(image: UIImage(systemName: "trash"), style: .plain, target: self, action: #selector(deleteTapped)),
-            UIBarButtonItem(title: "Sửa", style: .plain, target: self, action: #selector(editTapped)),
-        ]
-        navigationItem.rightBarButtonItems?.first?.tintColor = .systemRed
+        navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "trash"), style: .plain, target: self, action: #selector(deleteTapped))
+        navigationItem.rightBarButtonItem?.tintColor = .systemRed
         tableView.keyboardDismissMode = .interactive
-        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "info")
+        tableView.estimatedRowHeight = 44
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.register(InfoFieldCell.self, forCellReuseIdentifier: "field")
         tableView.register(PeriodTabsCell.self, forCellReuseIdentifier: "tabs")
         tableView.register(PhotoGridCell.self, forCellReuseIdentifier: "grid")
         tableView.register(ZincCell.self, forCellReuseIdentifier: "zinc")
@@ -47,7 +48,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
     // MARK: Data
 
     @objc private func reload() {
-        Task {
+        Task { [self] in
             do {
                 async let p = StudyDB.shared.getPatient(id: patientId)
                 async let r = StudyDB.shared.listRecords(patientId: patientId)
@@ -71,17 +72,10 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         records.last(where: { $0.category == .serum_zinc && $0.timePoint == tp })?.data ?? ""
     }
 
-    @objc private func editTapped() {
-        guard let p = patient else { return }
-        let form = PatientFormViewController(patient: p)
-        form.onSaved = { [weak self] _ in self?.reload() }
-        present(UINavigationController(rootViewController: form), animated: true)
-    }
-
     @objc private func deleteTapped() {
         guard let p = patient else { return }
         confirm(title: "Xóa bệnh nhân?", message: "Hành động này sẽ xóa \(p.fullName) và toàn bộ ảnh liên quan. Không thể hoàn tác.", destructiveTitle: "Xóa") {
-            Task {
+            Task { [self] in
                 do {
                     let paths = try await StudyDB.shared.deletePatient(id: p.id)
                     paths.forEach { ImageStore.delete(dbPath: $0) }
@@ -96,7 +90,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
     override func numberOfSections(in tableView: UITableView) -> Int { patient == nil ? 0 : Section.allCases.count }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        Section(rawValue: section) == .info ? 6 : 1
+        Section(rawValue: section) == .info ? 7 : 1
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
@@ -121,16 +115,8 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         guard let p = patient else { return UITableViewCell() }
         switch Section(rawValue: indexPath.section)! {
         case .info:
-            let cell = UITableViewCell(style: .value1, reuseIdentifier: nil)
-            cell.selectionStyle = .none
-            let rows: [(String, String)] = [
-                ("Mã số", p.code), ("Họ tên", p.fullName), ("Ngày sinh", Fmt.date(p.dateOfBirth)),
-                ("Giới tính", p.gender.label), ("Địa chỉ", p.address.isEmpty ? "—" : p.address),
-                ("Điện thoại", p.phone.isEmpty ? "—" : p.phone),
-            ]
-            cell.textLabel?.text = rows[indexPath.row].0
-            cell.detailTextLabel?.text = rows[indexPath.row].1
-            cell.detailTextLabel?.numberOfLines = 0
+            let cell = tableView.dequeueReusableCell(withIdentifier: "field", for: indexPath) as! InfoFieldCell
+            configureInfo(cell, row: indexPath.row, p: p)
             return cell
         case .tabs:
             let cell = tableView.dequeueReusableCell(withIdentifier: "tabs", for: indexPath) as! PeriodTabsCell
@@ -164,6 +150,114 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         }
     }
 
+    // MARK: Inline info editing
+
+    private func configureInfo(_ cell: InfoFieldCell, row: Int, p: Patient) {
+        let titles = ["ID", "Mã số", "Họ tên", "Ngày sinh", "Giới tính", "Địa chỉ", "Điện thoại"]
+        let values = [String(p.id), p.code, p.fullName, Fmt.date(p.dateOfBirth), p.gender.label, p.address, p.phone]
+        let keyboards: [UIKeyboardType] = [.numberPad, .default, .default, .default, .default, .default, .phonePad]
+        cell.field.inputView = nil
+        cell.configure(title: titles[row], value: values[row],
+                       placeholder: row >= 5 ? "Chưa có" : "", keyboard: keyboards[row],
+                       multiline: row == 5)
+        cell.onCommit = { [weak self] text in self?.commitInfo(row: row, text: text) ?? false }
+        switch row {
+        case 3:
+            let picker = UIDatePicker()
+            picker.datePickerMode = .date
+            picker.preferredDatePickerStyle = .wheels
+            picker.timeZone = TimeZone(identifier: "UTC")
+            picker.maximumDate = Date()
+            picker.date = Fmt.parseISODate(p.dateOfBirth) ?? Date()
+            picker.addAction(UIAction { [weak cell] action in
+                guard let dp = action.sender as? UIDatePicker else { return }
+                cell?.field.text = Fmt.date(Fmt.isoDate(dp.date))
+            }, for: .valueChanged)
+            cell.field.inputView = picker
+        case 4:
+            let picker = UIPickerView()
+            picker.dataSource = self
+            picker.delegate = self
+            picker.selectRow(Gender.allCases.firstIndex(of: p.gender) ?? 0, inComponent: 0, animated: false)
+            cell.field.inputView = picker
+            genderCell = cell
+        default:
+            break
+        }
+    }
+
+    /// Validates and saves one field. Returns false to revert the field's text.
+    private func commitInfo(row: Int, text: String) -> Bool {
+        guard let original = patient else { return false }
+        var p = original
+        switch row {
+        case 0:
+            guard let v = Int(text), v >= 1 else {
+                showError(StudyDB.DBError(message: "ID phải là số nguyên dương"), title: "Không hợp lệ")
+                return false
+            }
+            p.id = v
+        case 1:
+            guard !text.isEmpty else {
+                showError(StudyDB.DBError(message: "Mã số không được để trống"), title: "Không hợp lệ")
+                return false
+            }
+            p.code = text
+        case 2:
+            guard !text.isEmpty else {
+                showError(StudyDB.DBError(message: "Họ tên không được để trống"), title: "Không hợp lệ")
+                return false
+            }
+            p.fullName = text
+        case 3:
+            guard let iso = Fmt.isoFromDisplay(text) else {
+                showError(StudyDB.DBError(message: "Ngày sinh không hợp lệ (dd/mm/yyyy)"), title: "Không hợp lệ")
+                return false
+            }
+            p.dateOfBirth = iso
+        case 4:
+            guard let g = Gender.allCases.first(where: { $0.label == text }) else { return false }
+            p.gender = g
+        case 5:
+            p.address = text
+        default:
+            p.phone = text
+        }
+        guard p != original else { return true }
+        patient = p
+        title = p.fullName
+        Task { [self] in
+            do {
+                try await StudyDB.shared.updatePatient(originalId: original.id, p)
+                NotificationCenter.default.post(name: .patientDidChange, object: nil)
+                if p.id != original.id {
+                    patientId = p.id
+                    reload()
+                }
+            } catch {
+                showError(error, title: "Không lưu được")
+                reload()
+            }
+        }
+        return true
+    }
+
+    // MARK: Gender picker
+
+    func numberOfComponents(in pickerView: UIPickerView) -> Int { 1 }
+
+    func pickerView(_ pickerView: UIPickerView, numberOfRowsInComponent component: Int) -> Int {
+        Gender.allCases.count
+    }
+
+    func pickerView(_ pickerView: UIPickerView, titleForRow row: Int, forComponent component: Int) -> String? {
+        Gender.allCases[row].label
+    }
+
+    func pickerView(_ pickerView: UIPickerView, didSelectRow row: Int, inComponent component: Int) {
+        genderCell?.field.text = Gender.allCases[row].label
+    }
+
     // MARK: Zinc
 
     private func saveZinc(_ value: String) {
@@ -171,7 +265,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         let tp = period
         zincSaving = true
         tableView.reloadSections([Section.zinc.rawValue], with: .none)
-        Task {
+        Task { [self] in
             do {
                 try await StudyDB.shared.addRecord(patientId: patientId, category: .serum_zinc, timePoint: tp, data: value)
                 records = try await StudyDB.shared.listRecords(patientId: patientId)
@@ -186,7 +280,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
 
     private func deletePhoto(_ rec: PatientRecord) {
         confirm(title: "Xóa ảnh?", message: "Ảnh sẽ bị xóa vĩnh viễn.", destructiveTitle: "Xóa") {
-            Task {
+            Task { [self] in
                 do {
                     try await StudyDB.shared.deleteRecord(patientId: self.patientId, recordId: rec.id)
                     ImageStore.delete(dbPath: rec.data)
@@ -226,7 +320,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         picker.dismiss(animated: true)
         guard !results.isEmpty else { return }
         let cat = pendingCategory, tp = period
-        Task {
+        Task { [self] in
             var images: [UIImage] = []
             for r in results {
                 if let img = await Self.loadImage(r.itemProvider) { images.append(img) }
@@ -239,7 +333,7 @@ final class PatientDetailViewController: UITableViewController, PHPickerViewCont
         picker.dismiss(animated: true)
         guard let img = info[.originalImage] as? UIImage else { return }
         let cat = pendingCategory, tp = period
-        Task { await upload([img], category: cat, timePoint: tp) }
+        Task { [self] in await upload([img], category: cat, timePoint: tp) }
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { picker.dismiss(animated: true) }

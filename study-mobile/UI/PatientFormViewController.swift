@@ -1,9 +1,8 @@
 import UIKit
 
-/// Create or edit a patient.
+/// Creates a new patient. Existing patients are edited inline on the detail page.
 final class PatientFormViewController: UIViewController {
-    private let existing: Patient?
-    /// Called with the patient id after a successful save.
+    /// Called with the new patient's id after a successful save.
     var onSaved: ((Int) -> Void)?
 
     private let codeField = UITextField()
@@ -14,16 +13,10 @@ final class PatientFormViewController: UIViewController {
     private let phoneField = UITextField()
     private let scroll = UIScrollView()
 
-    init(patient: Patient?) {
-        existing = patient
-        super.init(nibName: nil, bundle: nil)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
-        title = existing == nil ? "Thêm bệnh nhân" : "Sửa thông tin"
+        title = "Thêm bệnh nhân"
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Hủy", style: .plain, target: self, action: #selector(cancel))
         navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Lưu", style: .done, target: self, action: #selector(save))
 
@@ -34,7 +27,7 @@ final class PatientFormViewController: UIViewController {
             f.heightAnchor.constraint(equalToConstant: 44).isActive = true
         }
         style(codeField, "Mã số bệnh nhân"); codeField.autocapitalizationType = .allCharacters
-        style(nameField, "Họ tên bệnh nhân"); nameField.autocapitalizationType = .words; nameField.autocorrectionType = .no
+        style(nameField, "Họ tên bệnh nhân"); nameField.autocapitalizationType = .words
         style(addressField, "Địa chỉ")
         style(phoneField, "Số điện thoại"); phoneField.keyboardType = .phonePad
 
@@ -44,15 +37,6 @@ final class PatientFormViewController: UIViewController {
         datePicker.maximumDate = Date()
         datePicker.date = Fmt.parseISODate("1990-01-01") ?? Date()
         genderControl.selectedSegmentIndex = 0
-
-        if let p = existing {
-            codeField.text = p.code
-            nameField.text = p.fullName
-            datePicker.date = Fmt.parseISODate(p.dateOfBirth) ?? datePicker.date
-            genderControl.selectedSegmentIndex = Gender.allCases.firstIndex(of: p.gender) ?? 0
-            addressField.text = p.address
-            phoneField.text = p.phone
-        }
 
         func labeled(_ text: String, _ v: UIView, required: Bool = false) -> UIStackView {
             let l = UILabel()
@@ -104,18 +88,10 @@ final class PatientFormViewController: UIViewController {
         let address = addressField.text ?? ""
         let phone = phoneField.text ?? ""
         navigationItem.rightBarButtonItem?.isEnabled = false
-        Task {
+        Task { [self] in
             do {
-                let id: Int
-                if var p = existing {
-                    p.code = code; p.fullName = name; p.dateOfBirth = dob
-                    p.gender = gender; p.address = address; p.phone = phone
-                    try await StudyDB.shared.updatePatient(p)
-                    id = p.id
-                } else {
-                    id = try await StudyDB.shared.createPatient(code: code, fullName: name, dateOfBirth: dob,
+                let id = try await StudyDB.shared.createPatient(code: code, fullName: name, dateOfBirth: dob,
                                                                 gender: gender, address: address, phone: phone)
-                }
                 dismiss(animated: true) { self.onSaved?(id) }
             } catch {
                 navigationItem.rightBarButtonItem?.isEnabled = true

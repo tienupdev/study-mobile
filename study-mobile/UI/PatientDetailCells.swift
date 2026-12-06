@@ -174,3 +174,105 @@ final class ZincCell: UITableViewCell, UITextFieldDelegate {
         onSave?((field.text ?? "").trimmingCharacters(in: .whitespaces))
     }
 }
+
+/// A label with an inline-editable value. Tapping anywhere on the row starts editing.
+/// Multi-line rows (address) let Return insert a line break; other rows end editing on Return.
+final class InfoFieldCell: UITableViewCell, UITextViewDelegate {
+    let field = UITextView()
+    private let titleLabel = UILabel()
+    private let placeholderLabel = UILabel()
+    private var multiline = false
+    /// Called when editing ends with the new text. Return false to revert the field.
+    var onCommit: ((String) -> Bool)?
+    private var committed = ""
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        titleLabel.font = .preferredFont(forTextStyle: .body)
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        field.font = .preferredFont(forTextStyle: .body)
+        field.textColor = .secondaryLabel
+        field.textAlignment = .right
+        field.backgroundColor = .clear
+        field.isScrollEnabled = false
+        field.textContainerInset = .zero
+        field.textContainer.lineFragmentPadding = 0
+        field.autocorrectionType = .no
+        field.returnKeyType = .done
+        field.delegate = self
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let bar = UIToolbar(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
+        bar.items = [
+            UIBarButtonItem(systemItem: .flexibleSpace),
+            UIBarButtonItem(barButtonSystemItem: .done, target: field, action: #selector(UIResponder.resignFirstResponder)),
+        ]
+        field.inputAccessoryView = bar
+
+        placeholderLabel.font = .preferredFont(forTextStyle: .body)
+        placeholderLabel.textColor = .placeholderText
+        placeholderLabel.textAlignment = .right
+        placeholderLabel.numberOfLines = 0
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        field.addSubview(placeholderLabel)
+        NSLayoutConstraint.activate([
+            placeholderLabel.topAnchor.constraint(equalTo: field.topAnchor),
+            placeholderLabel.leadingAnchor.constraint(equalTo: field.leadingAnchor),
+            placeholderLabel.trailingAnchor.constraint(equalTo: field.trailingAnchor),
+        ])
+
+        let row = UIStackView(arrangedSubviews: [titleLabel, field])
+        row.spacing = 12
+        row.alignment = .top
+        row.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: contentView.layoutMarginsGuide.topAnchor),
+            row.bottomAnchor.constraint(equalTo: contentView.layoutMarginsGuide.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.trailingAnchor),
+        ])
+        contentView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(focusField)))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(title: String, value: String, placeholder: String, keyboard: UIKeyboardType, multiline: Bool) {
+        titleLabel.text = title
+        field.keyboardType = keyboard
+        self.multiline = multiline
+        committed = value
+        field.text = value
+        placeholderLabel.text = placeholder
+        placeholderLabel.isHidden = !value.isEmpty
+    }
+
+    @objc private func focusField() { field.becomeFirstResponder() }
+
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        if text == "\n" && !multiline {
+            textView.resignFirstResponder()
+            return false
+        }
+        return true
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        placeholderLabel.isHidden = !textView.text.isEmpty
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        let text = textView.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text != committed {
+            if onCommit?(text) == true {
+                committed = text
+                textView.text = text
+            } else {
+                textView.text = committed
+            }
+        }
+        placeholderLabel.isHidden = !textView.text.isEmpty
+    }
+}

@@ -37,7 +37,7 @@ enum TimePoint: String, CaseIterable {
     }
 }
 
-struct Patient {
+struct Patient: Equatable {
     var id: Int
     var code: String
     var fullName: String

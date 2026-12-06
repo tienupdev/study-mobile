@@ -2,18 +2,24 @@ import UIKit
 
 final class PatientCell: UITableViewCell {
     static let reuseID = "PatientCell"
+    private let idLabel = UILabel()
     private let nameLabel = UILabel()
     private let dots = DotsView()
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         accessoryType = .disclosureIndicator
+        idLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        idLabel.textColor = .secondaryLabel
+        idLabel.setContentHuggingPriority(.required, for: .horizontal)
+        idLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        idLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 35).isActive = true
         nameLabel.font = .preferredFont(forTextStyle: .headline)
         nameLabel.numberOfLines = 2
         nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         dots.setContentHuggingPriority(.required, for: .horizontal)
         dots.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let row = UIStackView(arrangedSubviews: [nameLabel, dots])
+        let row = UIStackView(arrangedSubviews: [idLabel, nameLabel, dots])
         row.axis = .horizontal
         row.spacing = 12
         row.alignment = .center
@@ -29,6 +35,7 @@ final class PatientCell: UITableViewCell {
     required init?(coder: NSCoder) { fatalError() }
 
     func configure(_ p: Patient) {
+        idLabel.text = "\(p.id)"
         nameLabel.text = p.fullName
         dots.set(p.recordCounts)
     }
@@ -54,6 +61,7 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
 
         navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(addTapped))
         tableView.register(PatientCell.self, forCellReuseIdentifier: PatientCell.reuseID)
+        NotificationCenter.default.addObserver(self, selector: #selector(reload), name: .patientDidChange, object: nil)
         tableView.keyboardDismissMode = .onDrag
         refreshControl = UIRefreshControl()
         refreshControl?.addTarget(self, action: #selector(reload), for: .valueChanged)
@@ -65,7 +73,7 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
     }
 
     @objc private func reload() {
-        Task {
+        Task { [self] in
             do {
                 all = try await StudyDB.shared.listPatients()
                 hasLoaded = true
@@ -87,7 +95,7 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
     func updateSearchResults(for searchController: UISearchController) { applyFilter() }
 
     @objc private func addTapped() {
-        let form = PatientFormViewController(patient: nil)
+        let form = PatientFormViewController()
         form.onSaved = { [weak self] newId in
             guard let self else { return }
             self.navigationController?.pushViewController(PatientDetailViewController(patientId: newId), animated: true)
@@ -115,7 +123,7 @@ final class PatientListViewController: UITableViewController, UISearchResultsUpd
         let del = UIContextualAction(style: .destructive, title: "Xóa") { [weak self] _, _, done in
             guard let self else { return done(false) }
             self.confirm(title: "Xóa bệnh nhân?", message: "Hành động này sẽ xóa \(p.fullName) và toàn bộ ảnh liên quan. Không thể hoàn tác.", destructiveTitle: "Xóa") {
-                Task {
+                Task { [self] in
                     do {
                         let paths = try await StudyDB.shared.deletePatient(id: p.id)
                         paths.forEach { ImageStore.delete(dbPath: $0) }

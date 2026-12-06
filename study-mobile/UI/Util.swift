@@ -86,3 +86,19 @@ final class DotsView: UIStackView {
         }
     }
 }
+
+extension Fmt {
+    /// "12/05/1990" -> "1990-05-12", or nil when the text is not a valid date.
+    static func isoFromDisplay(_ s: String) -> String? {
+        let parts = s.split(separator: "/").map { String($0) }
+        guard parts.count == 3, let d = Int(parts[0]), let m = Int(parts[1]), let y = Int(parts[2]),
+              (1...31).contains(d), (1...12).contains(m), (1900...2100).contains(y) else { return nil }
+        let iso = String(format: "%04d-%02d-%02d", y, m, d)
+        return parseISODate(iso) == nil ? nil : iso
+    }
+}
+
+extension Notification.Name {
+    /// Posted after a patient's saved fields change, so other screens can refresh.
+    static let patientDidChange = Notification.Name("study.patientDidChange")
+}

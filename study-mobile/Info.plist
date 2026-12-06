@@ -19,6 +19,8 @@
 			</array>
 		</dict>
 	</dict>
+	<key>CFBundleDisplayName</key>
+	<string>Lấy mẫu</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Dùng camera để chụp ảnh bệnh nhân và toa thuốc.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

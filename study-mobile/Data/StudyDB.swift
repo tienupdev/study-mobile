@@ -66,6 +66,9 @@ final class StudyDB {
     static func friendly(_ error: Error) -> Error {
         if error is DBError || error is DBSettings.LoadError { return error }
         let text = "\(error)"
+        if text.contains("patients_pkey") {
+            return DBError(message: "ID này đã được dùng cho bệnh nhân khác")
+        }
         if text.contains("23505") || text.lowercased().contains("duplicate key") {
             return DBError(message: "Mã số bệnh nhân đã tồn tại")
         }
@@ -154,13 +157,15 @@ final class StudyDB {
         }
     }
 
-    func updatePatient(_ p: Patient) async throws {
+    /// Updates every field, including the id. Records follow via ON UPDATE CASCADE.
+    func updatePatient(originalId: Int, _ p: Patient) async throws {
         try await perform { c in
-            _ = try self.rows(c, """
-                UPDATE patients SET patient_code = $1, full_name = $2, date_of_birth = $3::date,
-                  gender = $4::gender_enum, address = $5, phone = $6, updated_at = CURRENT_TIMESTAMP
-                WHERE id = $7
-                """, [p.code, p.fullName, p.dateOfBirth, p.gender.rawValue, p.address, p.phone, p.id])
+            let r = try self.rows(c, """
+                UPDATE patients SET id = $1::bigint, patient_code = $2, full_name = $3, date_of_birth = $4::date,
+                  gender = $5::gender_enum, address = $6, phone = $7, updated_at = CURRENT_TIMESTAMP
+                WHERE id = $8::bigint RETURNING id
+                """, [p.id, p.code, p.fullName, p.dateOfBirth, p.gender.rawValue, p.address, p.phone, originalId])
+            if r.isEmpty { throw DBError(message: "Không tìm thấy bệnh nhân") }
         }
     }
 

@@ -136,7 +136,7 @@ private final class ZoomCell: UICollectionViewCell, UIScrollViewDelegate {
     func load(path: String) {
         currentPath = path
         spinner.startAnimating()
-        Task {
+        Task { [self] in
             let img = await ImageStore.fullImage(dbPath: path)
             guard currentPath == path else { return }
             spinner.stopAnimating()
