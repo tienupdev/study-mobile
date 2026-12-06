@@ -15,11 +15,19 @@
 					<string>Default Configuration</string>
 					<key>UISceneDelegateClassName</key>
 					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
-					<key>UISceneStoryboardFile</key>
-					<string>Main</string>
 				</dict>
 			</array>
 		</dict>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Dùng camera để chụp ảnh bệnh nhân và toa thuốc.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Chọn ảnh bệnh nhân và toa thuốc từ thư viện.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Kết nối tới máy chủ cơ sở dữ liệu Postgres trong mạng nội bộ.</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 </dict>
 </plist>
