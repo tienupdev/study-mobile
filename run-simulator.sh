@@ -6,7 +6,7 @@ set -euo pipefail
 XCODE_APP="/Volumes/SSD/Macintosh HD/Applications/Xcode.app"
 DEVICE_NAME="iPhone 16 Pro Max"
 SCHEME="study-mobile"
-BUNDLE_ID="mac.study-mobile"
+BUNDLE_ID="mac.mobile.patient"
 
 SKIP_BUILD=0
 for arg in "$@"; do

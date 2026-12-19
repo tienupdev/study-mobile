@@ -120,9 +120,10 @@ final class StudyDB {
     func createPatient(code: String, fullName: String, dateOfBirth: String, gender: Gender,
                        address: String, phone: String) async throws -> Int {
         try await perform { db in
+            // id = current MAX(id) + 1 (not the AUTOINCREMENT counter, which keeps counting past deleted rows).
             _ = try db.query("""
-                INSERT INTO patients (patient_code, full_name, date_of_birth, gender, address, phone)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO patients (id, patient_code, full_name, date_of_birth, gender, address, phone)
+                SELECT COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, ? FROM patients
                 """, [code, fullName, dateOfBirth, gender.rawValue, address, phone])
             return db.lastInsertID
         }
@@ -140,13 +141,18 @@ final class StudyDB {
         }
     }
 
-    /// Deletes the patient (rows cascade). Returns image paths of its records so the caller can remove the files.
+    /// Deletes the patient (records cascade) and shifts every later patient up by one so ids stay continuous.
+    /// Returns image paths of its records so the caller can remove the files.
     func deletePatient(id: Int) async throws -> [String] {
         try await perform { db in
             try db.transaction {
                 let paths = try db.query("SELECT data FROM patient_records WHERE patient_id = ? AND category <> 'serum_zinc'", [id])
                     .compactMap { $0.optionalString(0) }
                 _ = try db.query("DELETE FROM patients WHERE id = ?", [id])
+                // One statement closes the gap. SQLite walks the rowid range in ascending order, so each row moves
+                // into the slot just freed by the previous one (no collision); ON UPDATE CASCADE carries the records.
+                // Moved rows are marked dirty (updated_at untouched) so the next sync pushes their new ids.
+                _ = try db.query("UPDATE patients SET id = id - 1, dirty = 1 WHERE id > ?", [id])
                 return paths
             }
         }
@@ -164,8 +170,8 @@ final class StudyDB {
     func addRecord(patientId: Int, category: PhotoCategory, timePoint: TimePoint, data: String, note: String = "") async throws {
         try await perform { db in
             _ = try db.query("""
-                INSERT INTO patient_records (patient_id, category, time_point, data, note)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO patient_records (id, patient_id, category, time_point, data, note)
+                SELECT COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ? FROM patient_records
                 """, [patientId, category.rawValue, timePoint.rawValue, data, note])
         }
     }

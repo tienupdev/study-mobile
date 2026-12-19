@@ -57,21 +57,21 @@ enum RemoteSync {
     private static func pushSnapshot(_ snap: SyncSnapshot, on c: Connection) throws {
         try RemoteDB.run(c, "BEGIN")
         do {
-            // 1. deletions (records first, then patients)
-            for d in snap.deletes where d.kind == "record" {
-                try RemoteDB.run(c, "DELETE FROM patient_records WHERE id = $1", [d.remoteId])
-            }
-            for d in snap.deletes where d.kind == "patient" {
-                try RemoteDB.run(c, "DELETE FROM patients WHERE id = $1", [d.remoteId])
+            // 1. deletions (records first, then patients): one DELETE per kind (per chunk)
+            for kind in ["record", "patient"] {
+                let table = kind == "record" ? "patient_records" : "patients"
+                for chunk in snap.deletes.filter({ $0.kind == kind }).chunked(1000) {
+                    try RemoteDB.run(c, "DELETE FROM \(table) WHERE id IN (\(chunk.map { String($0.remoteId) }.joined(separator: ",")))")
+                }
             }
             // 2. patients (parents before records)
             // Swapped ids (A: 1→2 while B: 2→1) cannot be applied row by row: each UPDATE checks the primary key
             // immediately, so the first move collides with the row that still holds the target id.
             // Phase A parks every moved row on a temporary id; phase B (below) moves it to its final id.
             let current = try parkMovedPatients(snap.patients, on: c)
-            for p in snap.patients { try upsert(p, from: current[p.id], on: c) }
+            try upsertPatients(snap.patients, current: current, on: c)
             // 3. records (immutable: insert only)
-            for r in snap.records { try insert(r, on: c) }
+            for chunk in snap.records.chunked(500) { try insertRecords(chunk, on: c) }
             // 4. keep identity sequences ahead of the explicit ids we inserted
             for table in ["patients", "patient_records"] {
                 try RemoteDB.run(c, """
@@ -95,82 +95,145 @@ enum RemoteSync {
         StudyDB.DBError(message: "Xung đột dữ liệu: \(message)\nChưa có gì được gửi lên máy chủ.")
     }
 
+    /// Builds `($1::t1,$2::t2,…),(…)` for a multi-row VALUES list, plus the flattened parameters.
+    private static func values(_ rows: [[PostgresValueConvertible?]], casts: [String]) -> (sql: String, params: [PostgresValueConvertible?]) {
+        var params: [PostgresValueConvertible?] = []
+        let tuples = rows.map { row in
+            "(" + row.enumerated().map { i, v in
+                params.append(v)
+                return "$\(params.count)::\(casts[i])"
+            }.joined(separator: ",") + ")"
+        }
+        return (tuples.joined(separator: ","), params)
+    }
+
     /// Phase A of a push: moves every patient whose id is changing to a temporary id that no row can hold
-    /// (above every existing and target id). Returns, per local patient id, the remote id its row now has.
+    /// (above every existing and target id), in ONE UPDATE. Returns, per local patient id, the remote id its row now has.
     private static func parkMovedPatients(_ patients: [SyncPatient], on c: Connection) throws -> [Int: Int] {
         var current: [Int: Int] = [:]
         let remoteMax = try RemoteDB.run(c, "SELECT COALESCE(MAX(id), 0)::bigint FROM patients")[0][0].int()
         let base = max(remoteMax, patients.map { max($0.id, $0.syncedId ?? 0) }.max() ?? 0) + 1
+        var moves: [(old: Int, temp: Int)] = []
         for p in patients {
             guard let old = p.syncedId else { continue }   // never pushed: nothing to move
             if old == p.id {
                 current[p.id] = old
-                continue
+            } else {
+                moves.append((old, base + old))
+                current[p.id] = base + old
             }
-            let temp = base + old
-            try RemoteDB.run(c, "UPDATE patients SET id = $1::bigint WHERE id = $2::bigint", [temp, old])
-            current[p.id] = temp
+        }
+        for chunk in moves.chunked(1000) {
+            let list = chunk.map { "(\($0.old)::bigint,\($0.temp)::bigint)" }.joined(separator: ",")
+            try RemoteDB.run(c, "UPDATE patients p SET id = v.t FROM (VALUES \(list)) AS v(o, t) WHERE p.id = v.o")
         }
         return current
     }
 
-    /// Phase B: moves the row (currently at `from`, if it is on the remote) to its final id and updates its fields.
-    private static func upsert(_ p: SyncPatient, from current: Int?, on c: Connection) throws {
-        let updateSQL = """
-            UPDATE patients SET id = $1::bigint, patient_code = $2, full_name = $3, date_of_birth = $4::date,
-              gender = $5::gender_enum, address = $6, phone = $7, updated_at = $8::timestamp
-            WHERE id = $9::bigint RETURNING id
-            """
-        func update(from oldId: Int) throws -> Bool {
-            let rows = try RemoteDB.run(c, updateSQL, [p.id, p.code, p.fullName, p.dateOfBirth, p.gender,
-                                                       pg(p.address), pg(p.phone), p.updatedAt, oldId])
-            return !rows.isEmpty
+    private static func patientRow(_ p: SyncPatient) -> [PostgresValueConvertible?] {
+        [p.id, p.code, p.fullName, p.dateOfBirth, p.gender, pg(p.address), pg(p.phone)]
+    }
+    private static let patientCasts = ["bigint", "text", "text", "date", "gender_enum", "text", "text"]
+
+    /// Phase B: moves each row (currently at its parked/own id) to its final id and updates its fields. Set-based:
+    ///  1. one UPDATE for every row already known on the remote,
+    ///  2. one SELECT to classify the rest (match by code / conflict / new),
+    ///  3. one UPDATE for rows matched by code and one INSERT for new rows.
+    private static func upsertPatients(_ patients: [SyncPatient], current: [Int: Int], on c: Connection) throws {
+        // Returns the final ids that were actually updated.
+        func update(_ items: [(p: SyncPatient, from: Int)]) throws -> Set<Int> {
+            guard !items.isEmpty else { return [] }
+            let v = values(items.map { [$0.from] + patientRow($0.p) + [$0.p.updatedAt] },
+                           casts: ["bigint"] + patientCasts + ["timestamp"])
+            let rows = try RemoteDB.run(c, """
+                UPDATE patients t SET id = v.id, patient_code = v.code, full_name = v.name, date_of_birth = v.dob,
+                  gender = v.gender, address = v.addr, phone = v.phone, updated_at = v.upd
+                FROM (VALUES \(v.sql)) AS v(cur, id, code, name, dob, gender, addr, phone, upd)
+                WHERE t.id = v.cur RETURNING t.id
+                """, v.params)
+            return Set(try rows.map { try $0[0].int() })
         }
 
-        do {
-            // Already on the remote: update it in place (its id was parked in phase A if it changed).
-            if let current, try update(from: current) { return }
+        func wrap<T>(_ chunk: [SyncPatient], _ body: () throws -> T) throws -> T {
+            do { return try body() }
+            catch let e as StudyDB.DBError { throw e }
+            catch {
+                let who = chunk.count == 1 ? "bệnh nhân \(chunk[0].code) (ID \(chunk[0].id))" : "\(chunk.count) bệnh nhân"
+                throw StudyDB.DBError(message: "Không đồng bộ được \(who): \(error)\nChưa có gì được gửi lên máy chủ.")
+            }
+        }
 
-            // Never pushed (or deleted remotely): match by patient code.
-            let byCode = try RemoteDB.run(c, "SELECT id FROM patients WHERE patient_code = $1", [p.code])
-            if let existing = try byCode.first?[0].int() {
-                guard existing == p.id else {
-                    throw conflict("mã \(p.code) đã có trên máy chủ với ID \(existing) (trên máy là \(p.id)).")
+        var rest: [SyncPatient] = patients.filter { current[$0.id] == nil }   // never pushed: match by code
+        let known = patients.filter { current[$0.id] != nil }
+        for chunk in known.chunked(300) {
+            try wrap(chunk) {
+                let done = try update(chunk.map { ($0, current[$0.id]!) })
+                // Not found any more (deleted on the remote): treat like a new row.
+                rest += chunk.filter { !done.contains($0.id) }
+            }
+        }
+
+        for chunk in rest.chunked(300) {
+            try wrap(chunk) {
+                let codes = chunk.map { $0.code }
+                let marks = codes.indices.map { "$\($0 + 1)" }.joined(separator: ",")
+                let ids = chunk.map { String($0.id) }.joined(separator: ",")
+                let found = try RemoteDB.run(c, "SELECT id, patient_code FROM patients WHERE patient_code IN (\(marks)) OR id IN (\(ids))",
+                                             codes)
+                var byCode: [String: Int] = [:], byId: [Int: String] = [:]
+                for r in found {
+                    let id = try r[0].int(), code = try r[1].string()
+                    byCode[code] = id; byId[id] = code
                 }
-                _ = try update(from: p.id)
-                return
+                var toUpdate: [(p: SyncPatient, from: Int)] = [], toInsert: [SyncPatient] = []
+                for p in chunk {
+                    if let existing = byCode[p.code] {
+                        guard existing == p.id else {
+                            throw conflict("mã \(p.code) đã có trên máy chủ với ID \(existing) (trên máy là \(p.id)).")
+                        }
+                        toUpdate.append((p, p.id))
+                    } else if let other = byId[p.id] {
+                        throw conflict("ID \(p.id) đã được dùng cho bệnh nhân \(other) trên máy chủ.")
+                    } else {
+                        toInsert.append(p)
+                    }
+                }
+                _ = try update(toUpdate)
+                if !toInsert.isEmpty {
+                    let v = values(toInsert.map { patientRow($0) + [$0.createdAt, $0.updatedAt] },
+                                   casts: patientCasts + ["timestamp", "timestamp"])
+                    try RemoteDB.run(c, """
+                        INSERT INTO patients (id, patient_code, full_name, date_of_birth, gender, address, phone, created_at, updated_at)
+                        VALUES \(v.sql)
+                        """, v.params)
+                }
             }
-            let byId = try RemoteDB.run(c, "SELECT patient_code FROM patients WHERE id = $1", [p.id])
-            if let other = try byId.first?[0].string() {
-                throw conflict("ID \(p.id) đã được dùng cho bệnh nhân \(other) trên máy chủ.")
-            }
-            try RemoteDB.run(c, """
-                INSERT INTO patients (id, patient_code, full_name, date_of_birth, gender, address, phone, created_at, updated_at)
-                VALUES ($1::bigint, $2, $3, $4::date, $5::gender_enum, $6, $7, $8::timestamp, $9::timestamp)
-                """, [p.id, p.code, p.fullName, p.dateOfBirth, p.gender, pg(p.address), pg(p.phone), p.createdAt, p.updatedAt])
-        } catch let e as StudyDB.DBError {
-            throw e
-        } catch {
-            throw StudyDB.DBError(message: "Không đồng bộ được bệnh nhân \(p.code) (ID \(p.id)): \(error)\nChưa có gì được gửi lên máy chủ.")
         }
     }
 
-    private static func insert(_ r: SyncRecord, on c: Connection) throws {
-        let inserted = try RemoteDB.run(c, """
+    /// Inserts a chunk of records in one statement. Ids that already exist are fine if they are the very same
+    /// record (a retried sync), otherwise a conflict.
+    private static func insertRecords(_ records: [SyncRecord], on c: Connection) throws {
+        let v = values(records.map { [$0.id, $0.patientId, $0.category, $0.timePoint, $0.data, pg($0.note), $0.createdAt] },
+                       casts: ["bigint", "bigint", "photo_category_enum", "time_point_enum", "text", "text", "timestamp"])
+        let inserted = Set(try RemoteDB.run(c, """
             INSERT INTO patient_records (id, patient_id, category, time_point, data, note, created_at)
-            VALUES ($1::bigint, $2::bigint, $3::photo_category_enum, $4::time_point_enum, $5, $6, $7::timestamp)
+            VALUES \(v.sql)
             ON CONFLICT (id) DO NOTHING RETURNING id
-            """, [r.id, r.patientId, r.category, r.timePoint, r.data, pg(r.note), r.createdAt])
-        if !inserted.isEmpty { return }
+            """, v.params).map { try $0[0].int() })
+        let skipped = records.filter { !inserted.contains($0.id) }
+        guard !skipped.isEmpty else { return }
 
-        // The id exists already: fine if it is the very same record (a retried sync), otherwise a conflict.
-        let same = try RemoteDB.run(c, """
-            SELECT 1 FROM patient_records
-            WHERE id = $1::bigint AND patient_id = $2::bigint AND category = $3::photo_category_enum
-              AND time_point = $4::time_point_enum AND data = $5
-            """, [r.id, r.patientId, r.category, r.timePoint, r.data])
-        if same.isEmpty {
-            throw conflict("hồ sơ ID \(r.id) đã tồn tại trên máy chủ với nội dung khác.")
+        let existing = try RemoteDB.run(c, """
+            SELECT id, patient_id, category::text, time_point::text, data FROM patient_records
+            WHERE id IN (\(skipped.map { String($0.id) }.joined(separator: ",")))
+            """)
+        var byId: [Int: (Int, String, String, String)] = [:]
+        for r in existing { byId[try r[0].int()] = (try r[1].int(), try r[2].string(), try r[3].string(), try r[4].string()) }
+        for r in skipped {
+            guard let e = byId[r.id], e == (r.patientId, r.category, r.timePoint, r.data) else {
+                throw conflict("hồ sơ ID \(r.id) đã tồn tại trên máy chủ với nội dung khác.")
+            }
         }
     }
 

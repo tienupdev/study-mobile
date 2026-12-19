@@ -81,21 +81,24 @@ extension StudyDB {
         }
     }
 
-    /// Call after the remote transaction committed.
+    /// Call after the remote transaction committed. Set-based: a handful of statements, not one per row.
     func markSynced(_ snap: SyncSnapshot) async throws {
         try await perform { db in
             try db.transaction {
-                for p in snap.patients {
-                    // Stay dirty if the row was edited again after the snapshot was taken.
+                // Stay dirty if the row was edited again after the snapshot was taken.
+                for chunk in snap.patients.chunked(400) {
+                    let values = Array(repeating: "(?, ?)", count: chunk.count).joined(separator: ", ")
                     _ = try db.query("""
-                        UPDATE patients SET synced_id = ?, dirty = CASE WHEN updated_at = ? THEN 0 ELSE 1 END WHERE id = ?
-                        """, [p.id, p.updatedAt, p.id])
+                        WITH v(id, u) AS (VALUES \(values))
+                        UPDATE patients SET synced_id = id, dirty = CASE WHEN updated_at = (SELECT u FROM v WHERE v.id = patients.id) THEN 0 ELSE 1 END
+                        WHERE id IN (SELECT id FROM v)
+                        """, chunk.flatMap { [$0.id, $0.updatedAt] as [Any?] })
                 }
-                for r in snap.records {
-                    _ = try db.query("UPDATE patient_records SET synced = 1 WHERE id = ?", [r.id])
+                for chunk in snap.records.chunked(500) {
+                    _ = try db.query("UPDATE patient_records SET synced = 1 WHERE id IN (\(chunk.map { String($0.id) }.joined(separator: ",")))")
                 }
-                for d in snap.deletes {
-                    _ = try db.query("DELETE FROM sync_deletes WHERE id = ?", [d.rowId])
+                for chunk in snap.deletes.chunked(500) {
+                    _ = try db.query("DELETE FROM sync_deletes WHERE id IN (\(chunk.map { String($0.rowId) }.joined(separator: ",")))")
                 }
             }
         }
@@ -127,22 +130,32 @@ extension StudyDB {
                 guard try db.query("SELECT COUNT(*) FROM patients")[0].int(0) == 0 else {
                     throw DBError(message: "Cơ sở dữ liệu trên máy đã có dữ liệu, không thể tải đè")
                 }
-                for p in patients {
+                for chunk in patients.chunked(80) {
+                    let values = Array(repeating: "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)", count: chunk.count).joined(separator: ", ")
                     _ = try db.query("""
                         INSERT INTO patients (id, patient_code, full_name, date_of_birth, gender, address, phone,
                                               created_at, updated_at, synced_id, dirty)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                        """, [p.id, p.code, p.fullName, p.dateOfBirth, p.gender, p.address, p.phone,
-                              p.createdAt, p.updatedAt, p.id])
+                        VALUES \(values)
+                        """, chunk.flatMap { p in
+                            [p.id, p.code, p.fullName, p.dateOfBirth, p.gender, p.address, p.phone,
+                             p.createdAt, p.updatedAt, p.id] as [Any?] })
                 }
-                for r in records {
+                for chunk in records.chunked(100) {
+                    let values = Array(repeating: "(?, ?, ?, ?, ?, ?, ?, 1)", count: chunk.count).joined(separator: ", ")
                     _ = try db.query("""
                         INSERT INTO patient_records (id, patient_id, category, time_point, data, note, created_at, synced)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-                        """, [r.id, r.patientId, r.category, r.timePoint, r.data, r.note, r.createdAt])
+                        VALUES \(values)
+                        """, chunk.flatMap { r in
+                            [r.id, r.patientId, r.category, r.timePoint, r.data, r.note, r.createdAt] as [Any?] })
                 }
                 _ = try db.query("INSERT OR REPLACE INTO meta (key, value) VALUES ('initial_pull', 'done')")
             }
         }
+    }
+}
+
+extension Array {
+    func chunked(_ size: Int) -> [[Element]] {
+        stride(from: 0, to: count, by: size).map { Array(self[$0..<Swift.min($0 + size, count)]) }
     }
 }
